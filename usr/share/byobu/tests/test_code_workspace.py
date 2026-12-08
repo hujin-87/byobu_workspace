@@ -1,13 +1,17 @@
 #!/usr/bin/python3
 
+import fcntl
 import importlib.machinery
 import importlib.util
 import os
 from pathlib import Path
 import pty
+import select
 import shutil
+import struct
 import subprocess
 import tempfile
+import termios
 import time
 import unittest
 from unittest.mock import patch
@@ -232,6 +236,67 @@ class TmuxIntegrationTests(unittest.TestCase):
                     self.assertEqual(windows, [b"origin"])
                     binding = tmux("list-keys", "-T", "root", "C-k").stdout.decode()
                     self.assertIn("kill-window", binding)
+                finally:
+                    os.close(master)
+                    os.waitpid(client, 0)
+            finally:
+                subprocess.run(base + ["kill-server"], capture_output=True)
+
+    def test_ctrl_t_opens_and_closes_shortcut_help_popup(self):
+        commands = subprocess.run(["tmux", "list-commands"], capture_output=True)
+        if b"display-menu" not in commands.stdout:
+            self.skipTest("tmux display-menu not supported")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sock = root / "tmux.sock"
+            base = ["tmux", "-S", str(sock), "-f", "/dev/null"]
+
+            def tmux(*args):
+                return subprocess.run(base + list(args), check=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            try:
+                tmux("new-session", "-d", "-s", "t", "-c", str(root), "-n", "origin")
+                source_root = HELPER.parents[3]
+                tmux("set-environment", "-g", "BYOBU_PREFIX", str(source_root))
+                sourced = subprocess.run(
+                    base + ["source-file", str(source_root / "share/byobu/keybindings/f-keys.tmux")],
+                    capture_output=True)
+                self.assertEqual(sourced.returncode, 0, sourced.stderr.decode())
+                pane = tmux("display-message", "-p", "#{pane_id}").stdout.decode().strip()
+                env = dict(os.environ, TMUX=f"{sock},0,0", TMUX_PANE=pane)
+                client, master = pty.fork()
+                if client == 0:
+                    fcntl.ioctl(0, termios.TIOCSWINSZ,
+                                struct.pack("HHHH", 40, 120, 0, 0))
+                    os.execvpe("tmux", base + ["attach-session", "-t", "t"],
+                               dict(env, TERM="xterm"))
+                try:
+                    for _ in range(50):
+                        if b"t\n" in tmux("list-clients", "-F", "#{client_session}").stdout:
+                            break
+                        time.sleep(0.1)
+                    os.write(master, b"\x14")
+                    output = b""
+                    for _ in range(50):
+                        if select.select([master], [], [], 0.1)[0]:
+                            output += os.read(master, 65536)
+                        if all(name.encode() in output
+                               for name in ("F12", "Ctrl+F12", "Ctrl+K", "Ctrl+T")):
+                            break
+                    self.assertIn("Byobu 快捷键".encode(), output)
+                    for shortcut in ("F12", "Ctrl+F12", "Ctrl+K", "Ctrl+T"):
+                        self.assertIn(shortcut.encode(), output)
+                    os.write(master, b"q")
+                    output = b""
+                    for _ in range(50):
+                        if select.select([master], [], [], 0.1)[0]:
+                            output += os.read(master, 65536)
+                        if output:
+                            break
+                    self.assertNotIn("按 q / Esc 关闭".encode(), output)
+                    binding = tmux("list-keys", "-T", "root", "C-t").stdout.decode()
+                    self.assertIn("byobu-shortcut-help", binding)
                 finally:
                     os.close(master)
                     os.waitpid(client, 0)

@@ -1,0 +1,17 @@
+#!/bin/sh
+
+help_text='Byobu 快捷键
+F12        打开当前目录的 .code-workspace 工作区
+Ctrl+F12   搜索仓库、打印递交命令并自动复制
+Ctrl+K     关闭当前窗口及其中的进程
+Ctrl+T     显示本快捷键帮助'
+
+if tmux display-menu -T 'Byobu 快捷键' -x C -y S \
+	'F12        打开当前目录的 .code-workspace 工作区' '' 'display-message "F12: 打开工作区"' \
+	'Ctrl+F12   搜索仓库、打印递交命令并自动复制' '' 'display-message "Ctrl+F12: 递交命令+拷贝"' \
+	'Ctrl+K     关闭当前窗口及其中的进程' '' 'display-message "Ctrl+K: 关闭当前窗口"' \
+	'Ctrl+T     显示本快捷键帮助' '' 'display-message "Ctrl+T: 快捷键帮助"' \
+	'按 q / Esc 关闭' q 'display-message "Byobu 快捷键"'; then
+	exit 0
+fi
+tmux display-message -d 15000 "$help_text"

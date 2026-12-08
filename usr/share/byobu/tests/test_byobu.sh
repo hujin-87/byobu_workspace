@@ -618,6 +618,28 @@ assert_true "C-F12 binding prints repository commit commands" \
 	"grep -qE '^bind-key -n C-F12 run-shell .*byobu-commit-command' '$_fkeys'"
 assert_true "C-k binding kills the current window" \
 	"grep -qE '^bind-key -n C-k kill-window$' '$_fkeys'"
+assert_true "C-t binding opens shortcut help" \
+	"grep -qE '^bind-key -n C-t run-shell .*byobu-shortcut-help' '$_fkeys'"
+assert_true "shortcut help helper is unbound with F-keys" \
+	"grep -q '^unbind-key -n C-t$' '$BYOBU_PREFIX/share/byobu/keybindings/f-keys.tmux.disable'"
+assert_true "shortcut help helper is installed" \
+	"grep -q 'byobu-shortcut-help' '$BYOBU_PREFIX/lib/byobu/include/Makefile.am'"
+_shortcut_help="$BYOBU_PREFIX/lib/byobu/include/byobu-shortcut-help"
+for _shortcut in F12 Ctrl+F12 Ctrl+K Ctrl+T; do
+	assert_true "shortcut help includes $_shortcut" \
+		"grep -Fq '$_shortcut' '$_shortcut_help'"
+done
+
+_shortcut_tmp="$(mktemp -d)"
+printf '%s\n' '#!/bin/sh' \
+	'[ "$1" = "display-menu" ] && exit 1' \
+	'printf "%s\n" "$*" >> "$TMUX_CALL_LOG"' > "$_shortcut_tmp/tmux"
+chmod +x "$_shortcut_tmp/tmux"
+PATH="$_shortcut_tmp:$PATH" TMUX_CALL_LOG="$_shortcut_tmp/calls" "$_shortcut_help"
+assert_true "shortcut help falls back when menus are unavailable" \
+	"grep -q '^display-message ' '$_shortcut_tmp/calls'"
+rm -rf "$_shortcut_tmp"
+unset _shortcut_help _shortcut _shortcut_tmp
 assert_true "commit command helper is unbound with F-keys" \
 	"grep -q '^unbind-key -n C-F12$' '$BYOBU_PREFIX/share/byobu/keybindings/f-keys.tmux.disable'"
 assert_true "code workspace helper is installed" \

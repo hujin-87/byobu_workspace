@@ -51,3 +51,4 @@ and some convenient keybindings:
     Ctrl-Shift-F12               Mondrian squares
 
   Ctrl-K                         Kill the current window and its processes
+  Ctrl-T                         Show custom shortcut help
