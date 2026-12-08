@@ -4,3 +4,15 @@ mobile/build/
 mobile/dist/
 mobile/trustmux.egg-info/
 /debian/
+/build/
+/dist/
+/output/
+/*.deb
+Makefile.in
+/aclocal.m4
+/autom4te.cache/
+/configure
+/configure~
+/install-sh
+/missing
+/test-driver

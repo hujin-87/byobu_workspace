@@ -28,10 +28,10 @@ set -s escape-time 0
 # Change to Screen's ctrl-a escape sequence and use screen-like keys
 source $BYOBU_PREFIX/share/byobu/keybindings/tmux-screen-keys.conf
 
-# Add ^A, F12 to the prefix list
+# F12 opens code workspaces; Ctrl-a remains the prefix
 set -g prefix ^A
 # Note, prefix2 only available in tmux 1.6+
-set -g prefix2 F12
+set -g prefix2 None
 
 # Byobu's Keybindings
 source $BYOBU_PREFIX/share/byobu/keybindings/f-keys.tmux

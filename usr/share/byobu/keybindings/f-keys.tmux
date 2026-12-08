@@ -18,11 +18,13 @@
 #    along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ###############################################################################
 
-# Add F12 to the prefix list
-set -g prefix F12
+# F12 opens code workspaces; keep the Screen-style Ctrl-a prefix
+set -g prefix ^A
+set -g prefix2 None
 
 # Clear the slate
 source $BYOBU_PREFIX/share/byobu/keybindings/f-keys.tmux.disable
+bind-key -n F12 run-shell '$BYOBU_PREFIX/lib/byobu/include/byobu-code-workspace'
 
 # Byobu's Keybindings
 # Documented in: $BYOBU_PREFIX/share/doc/byobu/help.tmux.txt

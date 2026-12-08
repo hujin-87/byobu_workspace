@@ -610,6 +610,12 @@ assert_true "F2 binding still creates new-window" \
 	"grep -qE 'bind-key -n F2 new-window' '$_fkeys'"
 assert_true "C-S-F2 binding still creates new-session" \
 	"grep -qE 'bind-key -n C-S-F2 new-session' '$_fkeys'"
+assert_true "F12 binding opens code workspaces" \
+	"grep -qE '^bind-key -n F12 run-shell .*byobu-code-workspace' '$_fkeys'"
+assert_true "F12 is not used as a tmux prefix" \
+	"grep -qE '^set -g prefix2 None$' '$_fkeys'"
+assert_true "code workspace helper is installed" \
+	"grep -q 'byobu-code-workspace' '$BYOBU_PREFIX/lib/byobu/include/Makefile.am'"
 unset _fkeys
 
 # ---------------------------------------------------------------------------

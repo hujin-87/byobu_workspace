@@ -104,7 +104,7 @@ case "$bind_to" in
 			;;
 			tmux)
 				$BYOBU_SED_INLINE -e "/^set -g prefix/d" -e "/ send-prefix/d" -e "/^unbind-key -n C-${key}/d" "$keybindings"
-				echo "set -g prefix F12" >> "$keybindings"
+				echo "set -g prefix ^${KEY}" >> "$keybindings"
 				echo "unbind-key -n C-${key}" >> "$keybindings"
 				$BYOBU_BACKEND source "$BYOBU_PREFIX/share/byobu/profiles/tmuxrc" 2>/dev/null
 			;;
@@ -122,16 +122,10 @@ case "$bind_to" in
 			;;
 			tmux)
 				$BYOBU_SED_INLINE -e "/^set -g prefix/d" -e "/ send-prefix/d" -e "/^unbind-key -n C-${key}/d" "$keybindings"
-				echo "unbind-key -n C-${key}" >> "$keybindings"
-				if $BYOBU_BACKEND -V | grep " 1.5"; then
-					# tmux 1.5 supports a list of prefixes
-					echo "set -g prefix ^${KEY},F12" >> "$keybindings"
-				else
-					# tmux 1.6 and above supports prefix and prefix2
-					echo "set -g prefix ^${KEY}" >> "$keybindings"
-					echo "set -g prefix2 F12" >> "$keybindings"
-				fi
-				echo "bind ${key} send-prefix" >> "$keybindings"
+			echo "unbind-key -n C-${key}" >> "$keybindings"
+			echo "set -g prefix ^${KEY}" >> "$keybindings"
+			echo "set -g prefix2 None" >> "$keybindings"
+			echo "bind ${key} send-prefix" >> "$keybindings"
 				$BYOBU_BACKEND source "$BYOBU_PREFIX/share/byobu/profiles/tmuxrc" 2>/dev/null
 			;;
 		esac
