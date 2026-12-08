@@ -614,6 +614,12 @@ assert_true "F12 binding opens code workspaces" \
 	"grep -qE '^bind-key -n F12 run-shell .*byobu-code-workspace' '$_fkeys'"
 assert_true "F12 is not used as a tmux prefix" \
 	"grep -qE '^set -g prefix2 None$' '$_fkeys'"
+assert_true "C-F12 binding prints repository commit commands" \
+	"grep -qE '^bind-key -n C-F12 run-shell .*byobu-commit-command' '$_fkeys'"
+assert_true "C-k binding kills the current window" \
+	"grep -qE '^bind-key -n C-k kill-window$' '$_fkeys'"
+assert_true "commit command helper is unbound with F-keys" \
+	"grep -q '^unbind-key -n C-F12$' '$BYOBU_PREFIX/share/byobu/keybindings/f-keys.tmux.disable'"
 assert_true "code workspace helper is installed" \
 	"grep -q 'byobu-code-workspace' '$BYOBU_PREFIX/lib/byobu/include/Makefile.am'"
 unset _fkeys

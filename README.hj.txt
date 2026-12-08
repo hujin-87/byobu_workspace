@@ -169,3 +169,25 @@ Trustmux 是 tmux 的移动客户端，自身没有定义 F1~F12 默认功能，
 以 /home/hujin/workspace/odyssey/odyssey.code-workspace 为例:
 则依次F2打开 camera-sfw,chi-cdk,xxxx（省略中间部分）,ssc_drivers, 并F8对各自窗口命名
 注意: 如果有已经打开的相同路径的子窗口，则不需要打开，重命名即可
+
+--->
+开发 ctrl + F12 快捷键功能:
+解析 /home/hujin/workspace_agent/tools_commit 下的代码, 把搜索仓库名字生成递交命令的功能实现到当前的快捷键
+1. 以第0个子窗口为根目录, 扫描 init 下的 xml
+2. 根据xml，搜索当前子窗口的递交命令，打印出来
+
+--->
+开发 ctrl + k 快捷键功能:
+把当前窗口的 byobu 的会话杀掉
+
+--->
+对 ctrl + F12 快捷键功能，做下优化:
+1.
+当前路径的子窗口功能实测:
+/home/hujin/workspace/pandora/amss/LPAIDSP.HT.1.2/adsp_proc/ssc_drivers
+输出命令:
+"'$BYOBU_PREFIX/lib/byobu/include/byobu-commit-command' returned 1"
+
+做下如下优化:
+如果 当前层 搜索不到,则搜索上一层，如果还是搜不到，再搜索上一层，直到 以第0个子窗口为根目录 停止
+2. 打印的东西做自动拷贝

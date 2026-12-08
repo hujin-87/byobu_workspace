@@ -1,0 +1,287 @@
+#!/usr/bin/python3
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from urllib.parse import urlsplit
+import xml.etree.ElementTree as ET
+
+
+DEFAULT_TEMPLATE = "git push {pushbase}{project} HEAD:refs/for/{branch}"
+PLACEHOLDER = re.compile(r"\{([A-Za-z0-9_.-]+)\}")
+DEMO_PROJECT = re.compile(r"(?<![A-Za-z0-9_])xxx1(?![A-Za-z0-9_])")
+DEMO_BRANCH = re.compile(r"(?<![A-Za-z0-9_])xxx2(?![A-Za-z0-9_])")
+FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
+SEPARATOR = re.compile(r"[._-]")
+
+
+def tmux(*args, check=True):
+    result = subprocess.run(("tmux",) + args, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=10)
+    if check and result.returncode:
+        message = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"{' '.join(args)}: {message or 'tmux command failed'}")
+    return result
+
+
+def locations():
+    session = tmux("display-message", "-p", "#{session_id}").stdout.decode(
+        "utf-8", "replace").strip()
+    pane = os.environ.get("TMUX_PANE")
+    target = ("-t", pane) if pane else ()
+    current = tmux("display-message", "-p", *target,
+                   "#{pane_current_path}").stdout.decode("utf-8", "replace").strip()
+    root = tmux("display-message", "-p", "-t", f"{session}:0",
+                "#{pane_current_path}").stdout.decode("utf-8", "replace").strip()
+    return Path(current).resolve(), Path(root).resolve()
+
+
+def manifests(directory):
+    return sorted(directory.rglob("*.xml"), key=lambda path: str(path))
+
+
+def load_manifest(path):
+    remotes = {}
+    projects = []
+    default_remote = ""
+    default_revision = ""
+    root = None
+    for event, element in ET.iterparse(path, events=("start", "end")):
+        if event == "start":
+            if root is None:
+                root = element
+            if element.tag == "remote":
+                name = element.get("name", "")
+                if name:
+                    remotes[name] = dict(element.attrib)
+            elif element.tag == "default":
+                default_remote = element.get("remote", "")
+                default_revision = element.get("revision", "")
+        else:
+            if element.tag == "project" and element.get("name"):
+                projects.append(dict(element.attrib))
+            element.clear()
+    if not projects:
+        raise ValueError("XML 中没有找到任何 <project> 节点")
+    return projects, remotes, default_remote, default_revision
+
+
+def short_name(project):
+    return project["name"].rsplit("/", 1)[-1]
+
+
+def search_projects(projects, query):
+    query = query.strip()
+    if not query:
+        return []
+    multi_part = any(char in query for char in "-_./")
+    matches = []
+    for project in projects:
+        short = short_name(project)
+        matched = multi_part and query.casefold() in short.casefold()
+        if not matched:
+            matched = any(token.casefold().startswith(query.casefold())
+                          for token in SEPARATOR.split(short) if token)
+        if not matched and "/" in query:
+            matched = query.casefold() in project["name"].casefold()
+        if matched:
+            matches.append(project)
+    return matches
+
+
+def find_projects(root, current, projects):
+    path_matches = []
+    for project in projects:
+        project_path = project.get("path")
+        if project_path:
+            path = Path(project_path)
+            if not path.is_absolute():
+                path = root / path
+            if path.resolve() == current:
+                path_matches.append(project)
+    return path_matches or search_projects(projects, current.name)
+
+
+def branch_for(project, remotes, default_remote, default_revision):
+    branch = project.get("dest-branch") or project.get("upstream")
+    if branch:
+        return branch
+    revision = project.get("revision", "")
+    if revision and not FULL_SHA.fullmatch(revision):
+        return revision
+    remote_name = project.get("remote") or default_remote
+    branch = remotes.get(remote_name, {}).get("revision")
+    return branch or default_revision
+
+
+def push_base(project, remotes, default_remote):
+    remote_name = project.get("remote") or default_remote
+    remote = remotes.get(remote_name, {})
+    host = ""
+    port = 29418
+    for key in ("review", "fetch"):
+        value = remote.get(key, "")
+        if not value:
+            continue
+        parsed = urlsplit(value)
+        if parsed.hostname and (key == "review" or parsed.scheme.startswith("ssh")):
+            host = parsed.hostname
+            if parsed.scheme.startswith("ssh") and parsed.port:
+                port = parsed.port
+            break
+    return f"ssh://{host or 'gerrit.zyql.com'}:{port}/"
+
+
+def command_template(root):
+    path = root / "init/init.txt"
+    try:
+        lines = [line.strip() for line in path.read_text(encoding="utf-8-sig").splitlines()]
+    except OSError:
+        return DEFAULT_TEMPLATE
+    lines = [line for line in lines if line and not line.startswith("#")]
+    return "\n".join(lines) or DEFAULT_TEMPLATE
+
+
+def commit_command(project, remotes, default_remote, default_revision, template):
+    branch = branch_for(project, remotes, default_remote, default_revision) or "master"
+    base = push_base(project, remotes, default_remote)
+    parsed = urlsplit(base)
+    variables = {
+        "project": project["name"], "projectname": project["name"],
+        "name": project["name"], "repo": project["name"],
+        "short": short_name(project), "shortname": short_name(project),
+        "path": project.get("path", ""), "branch": branch,
+        "dest": branch, "destbranch": branch, "target": branch,
+        "revision": project.get("revision", ""),
+        "upstream": project.get("upstream", ""),
+        "remote": project.get("remote", ""), "host": parsed.hostname,
+        "port": str(parsed.port or 29418), "pushbase": base,
+    }
+    command = PLACEHOLDER.sub(lambda match: variables.get(match.group(1), match.group(0)),
+                              template)
+    command = DEMO_PROJECT.sub(project["name"], command)
+    return DEMO_BRANCH.sub(branch, command)
+
+
+def search_directories(root, current):
+    directory = current
+    if directory != root and root not in directory.parents:
+        yield directory
+        return
+    while True:
+        yield directory
+        if directory == root:
+            return
+        directory = directory.parent
+
+
+def matching_commands(root, current):
+    template = command_template(root)
+    loaded = []
+    errors = []
+    for path in manifests(root / "init"):
+        try:
+            loaded.append(load_manifest(path))
+        except (ET.ParseError, OSError, ValueError) as error:
+            errors.append(f"{path}: {error}")
+
+    for directory in search_directories(root, current):
+        commands = []
+        seen = set()
+        for projects, remotes, default_remote, default_revision in loaded:
+            for project in find_projects(root, directory, projects):
+                command = commit_command(project, remotes, default_remote,
+                                         default_revision, template)
+                if command not in seen:
+                    seen.add(command)
+                    commands.append(command)
+        if commands:
+            return commands, errors
+    return [], errors
+
+
+def clipboard_owner():
+    import tkinter
+
+    root = tkinter.Tk()
+    root.withdraw()
+    root.clipboard_clear()
+    root.clipboard_append(sys.stdin.read())
+
+    def check_owner():
+        owner = root.tk.call("selection", "own", "-selection", "CLIPBOARD")
+        if owner != root._w:
+            root.destroy()
+            return
+        root.after(500, check_owner)
+
+    root.after(500, check_owner)
+    root.mainloop()
+    return 0
+
+
+def copy_to_clipboard(text):
+    tmux("set-buffer", "--", text)
+    backends = []
+    if os.environ.get("WAYLAND_DISPLAY"):
+        backends.append(["wl-copy"])
+    if os.environ.get("DISPLAY"):
+        backends.extend((["xclip", "-selection", "clipboard"],
+                         ["xsel", "--clipboard", "--input"]))
+    for backend in backends:
+        if not shutil.which(backend[0]):
+            continue
+        try:
+            result = subprocess.run(backend, input=text.encode("utf-8"),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return True
+
+    if os.environ.get("DISPLAY"):
+        try:
+            owner = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "--clipboard-owner"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            owner.stdin.write(text.encode("utf-8"))
+            owner.stdin.close()
+            return True
+        except (OSError, BrokenPipeError):
+            pass
+    return False
+
+
+def main():
+    try:
+        current, root = locations()
+        commands, errors = matching_commands(root, current)
+    except (OSError, RuntimeError) as error:
+        print(f"byobu-commit-command: {error}", file=sys.stderr)
+        return 1
+
+    for error in errors:
+        print(f"byobu-commit-command: {error}", file=sys.stderr)
+    if not commands:
+        message = f"未找到仓库递交命令: {current}"
+        print(message, file=sys.stderr)
+        tmux("display-message", "-d", "10000", message)
+        return 1
+
+    output = "\n".join(commands)
+    print(output)
+    if not copy_to_clipboard(output):
+        print("byobu-commit-command: 系统剪贴板不可用，已复制到 tmux 缓冲区", file=sys.stderr)
+    tmux("display-message", "-d", "15000", output)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--clipboard-owner":
+        sys.exit(clipboard_owner())
+    sys.exit(main())

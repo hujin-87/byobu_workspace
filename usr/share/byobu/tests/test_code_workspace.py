@@ -192,6 +192,52 @@ class TmuxIntegrationTests(unittest.TestCase):
             finally:
                 subprocess.run(base + ["kill-server"], capture_output=True)
 
+    def test_ctrl_k_kills_current_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sock = root / "tmux.sock"
+            base = ["tmux", "-S", str(sock), "-f", "/dev/null"]
+
+            def tmux(*args):
+                return subprocess.run(base + list(args), check=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            try:
+                tmux("new-session", "-d", "-s", "t", "-c", str(root), "-n", "origin")
+                tmux("new-window", "-d", "-t", "t:1", "-c", str(root), "-n", "current")
+                tmux("select-window", "-t", "t:1")
+                source_root = HELPER.parents[3]
+                tmux("set-environment", "-g", "BYOBU_PREFIX", str(source_root))
+                sourced = subprocess.run(
+                    base + ["source-file", str(source_root / "share/byobu/keybindings/f-keys.tmux")],
+                    capture_output=True)
+                self.assertEqual(sourced.returncode, 0, sourced.stderr.decode())
+                pane = tmux("display-message", "-p", "-t", "t:1", "#{pane_id}").stdout.decode().strip()
+                env = dict(os.environ, TMUX=f"{sock},0,0", TMUX_PANE=pane)
+                client, master = pty.fork()
+                if client == 0:
+                    os.execvpe("tmux", base + ["attach-session", "-t", "t"],
+                               dict(env, TERM="xterm"))
+                try:
+                    for _ in range(50):
+                        if b"t\n" in tmux("list-clients", "-F", "#{client_session}").stdout:
+                            break
+                        time.sleep(0.1)
+                    os.write(master, b"\x0b")
+                    for _ in range(50):
+                        windows = tmux("list-windows", "-t", "t", "-F", "#W").stdout.splitlines()
+                        if windows == [b"origin"]:
+                            break
+                        time.sleep(0.1)
+                    self.assertEqual(windows, [b"origin"])
+                    binding = tmux("list-keys", "-T", "root", "C-k").stdout.decode()
+                    self.assertIn("kill-window", binding)
+                finally:
+                    os.close(master)
+                    os.waitpid(client, 0)
+            finally:
+                subprocess.run(base + ["kill-server"], capture_output=True)
+
 
 if __name__ == "__main__":
     unittest.main()

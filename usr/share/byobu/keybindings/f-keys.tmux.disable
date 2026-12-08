@@ -20,6 +20,8 @@
 
 # Undo Byobu's Keybindings
 unbind-key -n F12
+unbind-key -n C-F12
+unbind-key -n C-k
 unbind-key -n F1
 unbind-key -n S-F1
 unbind-key -n F2
