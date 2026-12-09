@@ -29,6 +29,8 @@ bind-key -n C-F12 run-shell '$BYOBU_PREFIX/lib/byobu/include/byobu-commit-comman
 bind-key -n C-k kill-window
 bind-key -n C-t run-shell '$BYOBU_PREFIX/lib/byobu/include/byobu-shortcut-help'
 bind-key -n C-v run-shell '$BYOBU_PREFIX/lib/byobu/include/byobu-window-status'
+set -g mouse on
+bind-key -T root MouseDown1Status select-window -t =
 
 # Byobu's Keybindings
 # Documented in: $BYOBU_PREFIX/share/doc/byobu/help.tmux.txt
