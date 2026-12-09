@@ -1,0 +1,105 @@
+#!/usr/bin/python3
+
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+
+EXTENSIONS = {".c", ".cpp", ".h", ".mk", ".yaml"}
+COLORS = {"clean": "default", "dirty": "colour229", "code": "colour217"}
+
+
+def tmux(*args):
+    return subprocess.run(("tmux",) + args, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=20)
+
+
+def checked_tmux(*args):
+    result = tmux(*args)
+    if result.returncode:
+        message = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"{' '.join(args)}: {message or 'tmux command failed'}")
+    return result.stdout
+
+
+def git_status(directory):
+    root = subprocess.run(("git", "-C", str(directory), "rev-parse", "--show-toplevel"),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    if root.returncode:
+        return "clean"
+    result = subprocess.run(("git", "-C", root.stdout.decode("utf-8", "surrogateescape").rstrip("\n"),
+                             "status", "--porcelain=v1", "-z", "--untracked-files=all"),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    if result.returncode:
+        return "clean"
+    entries = result.stdout.split(b"\0")
+    dirty = False
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if not entry:
+            continue
+        name = entry[3:]
+        if entry[:2] in (b"R ", b"C "):
+            index += 1
+        if Path(name.decode("utf-8", "surrogateescape")).suffix in EXTENSIONS:
+            return "code"
+        dirty = True
+    return "dirty" if dirty else "clean"
+
+
+def window_panes():
+    out = checked_tmux("list-panes", "-s", "-F",
+                       "#{window_id}\t#{pane_current_path}\t#{pane_active}\t#{pane_dead}"
+                       ).decode("utf-8", "surrogateescape")
+    panes = {}
+    for line in out.splitlines():
+        window, path, active, dead = line.split("\t")
+        if dead == "1":
+            continue
+        if active == "1" or window not in panes:
+            panes[window] = path
+    return panes
+
+
+def update_name_formats(panes, statuses):
+    name_format = "#[fg=white]#{window_index}.#{window_name}"
+    current_format = "#[bold]" + name_format
+    windows = list(panes)
+    for window in reversed(windows):
+        color = COLORS[statuses[window]]
+        separator = "#[fg=green]┆#[fg=white]"
+        if color != "default":
+            separator = f"#[bold]#[fg={color}]┆"
+        window_name = separator + "#{window_index}.#{window_name}"
+        condition = "#{?#{==:#{window_id}," + window + "},"
+        name_format = condition + window_name + "," + name_format + "}"
+        current_name = "#[bold]" + separator + "#{window_index}.#{window_name}"
+        current_format = condition + current_name + "," + current_format + "}"
+    checked_tmux("set-window-option", "-g", "window-status-format", name_format)
+    checked_tmux("set-window-option", "-g", "window-status-current-format", current_format)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Color tmux windows by git status")
+    parser.parse_args()
+    panes = window_panes()
+    summary = {"clean": 0, "dirty": 0, "code": 0}
+    statuses = {}
+    for window, path in panes.items():
+        status = git_status(Path(path))
+        checked_tmux("set-window-option", "-t", window, "window-style", "default")
+        statuses[window] = status
+        summary[status] += 1
+    update_name_formats(panes, statuses)
+    checked_tmux("display-message", "Git windows: {code} code, {dirty} dirty, {clean} clean".format(**summary))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, KeyError) as error:
+        print(f"byobu-window-status: {error}", file=sys.stderr)
+        sys.exit(1)

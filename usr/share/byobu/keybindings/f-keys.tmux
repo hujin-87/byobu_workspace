@@ -28,6 +28,7 @@ bind-key -n F12 run-shell '$BYOBU_PREFIX/lib/byobu/include/byobu-code-workspace'
 bind-key -n C-F12 run-shell '$BYOBU_PREFIX/lib/byobu/include/byobu-commit-command'
 bind-key -n C-k kill-window
 bind-key -n C-t run-shell '$BYOBU_PREFIX/lib/byobu/include/byobu-shortcut-help'
+bind-key -n C-v run-shell '$BYOBU_PREFIX/lib/byobu/include/byobu-window-status'
 
 # Byobu's Keybindings
 # Documented in: $BYOBU_PREFIX/share/doc/byobu/help.tmux.txt
