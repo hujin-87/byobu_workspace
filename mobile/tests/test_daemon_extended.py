@@ -445,38 +445,49 @@ class TestMachinesHandler(AsyncHTTPTestCase):
 # ---------------------------------------------------------------------------
 
 class TestTmuxListSessions(unittest.TestCase):
+    """The tree comes from one `list-panes -a`; see test_daemon_cost for the
+    fork-count and grouping guarantees. These pin the session-level fields
+    that used to be read from `list-sessions`."""
+
+    def _row(self, session, name, attached, window='@0', pane='%0',
+             window_name='main'):
+        return bm._FIELD_SEP.join([
+            pane, '0', '1', 'bash', '123', '0', '1',
+            session, name, attached,
+            window, '0', window_name, '1', '0', '0', '0', '0',
+            '', '', '', '', '',
+        ]) + '\n'
+
     def _run(self, sess_output):
-        def fake_tmux(*args):
-            if 'list-sessions' in args:
-                return sess_output
-            if 'list-windows' in args:
-                return '@0\t0\tmain\t1\n'
-            return '%0\t0\t1\tbash\t123\n'
-        with patch.object(bm, '_tmux', side_effect=fake_tmux):
+        with patch.object(bm, '_tmux', return_value=sess_output):
             return bm.tmux_list_sessions()
 
     def test_parses_attached_session(self):
-        sessions = self._run('$0\tmysession\t1\n')
+        sessions = self._run(self._row('$0', 'mysession', '1'))
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]['id'], '$0')
         self.assertEqual(sessions[0]['name'], 'mysession')
         self.assertTrue(sessions[0]['attached'])
 
     def test_parses_detached_session(self):
-        sessions = self._run('$1\twork\t0\n')
+        sessions = self._run(self._row('$1', 'work', '0'))
         self.assertFalse(sessions[0]['attached'])
 
     def test_multiple_sessions(self):
-        sessions = self._run('$0\ta\t1\n$1\tb\t0\n')
+        sessions = self._run(self._row('$0', 'a', '1', window='@0', pane='%0')
+                             + self._row('$1', 'b', '0', window='@1', pane='%1'))
         self.assertEqual(len(sessions), 2)
+        self.assertEqual([s['name'] for s in sessions], ['a', 'b'])
 
     def test_empty_output(self):
         self.assertEqual(self._run(''), [])
 
     def test_session_has_windows_list(self):
-        sessions = self._run('$0\tmain\t1\n')
+        sessions = self._run(self._row('$0', 'main', '1'))
         self.assertIn('windows', sessions[0])
         self.assertIsInstance(sessions[0]['windows'], list)
+        self.assertEqual(sessions[0]['windows'][0]['name'], 'main')
+        self.assertEqual(sessions[0]['windows'][0]['panes'][0]['id'], '%0')
 
 
 # ---------------------------------------------------------------------------
@@ -515,35 +526,50 @@ class TestTmuxWriteOps(unittest.TestCase):
         self.assertIn('split-window', calls[0])
         self.assertIn('@1', calls[0])
 
+    def _send(self, *args):
+        """tmux_send_keys is a coroutine: run it and return its tmux argv."""
+        calls = []
+        with patch.object(bm, '_tmux',
+                          side_effect=lambda *a: calls.append(a) or ''), \
+             patch.object(bm.asyncio, 'sleep'), \
+             patch.object(bm, '_smarter_pane_name', return_value='bash'):
+            asyncio.run(bm.tmux_send_keys(*args))
+        return calls
+
     def test_send_keys_with_enter_sends_keys_then_enter(self):
         # A shell-prompt probe (display-message) may run between the two
         # send-keys; only the send-keys calls are the contract.
-        calls = self._capture(bm.tmux_send_keys, '%0', 'ls', True)
-        sends = [c for c in calls if 'send-keys' in c]
+        sends = [c for c in self._send('%0', 'ls', True) if 'send-keys' in c]
         self.assertEqual(len(sends), 2)
         self.assertIn('ls', sends[0])
         self.assertIn('Enter', sends[1])
 
     def test_send_keys_without_enter_makes_one_call(self):
-        calls = self._capture(bm.tmux_send_keys, '%0', 'ls', False)
+        calls = self._send('%0', 'ls', False)
         self.assertEqual(len(calls), 1)
         self.assertIn('ls', calls[0])
 
     def test_send_keys_uses_literal_flag(self):
-        calls = self._capture(bm.tmux_send_keys, '%0', 'my text', False)
+        calls = self._send('%0', 'my text', False)
         self.assertIn('-l', calls[0])
 
     def test_send_keys_literal_with_enter_settles_before_enter(self):
         # Paste-burst-detecting TUIs (e.g. Codex CLI) swallow an Enter that
         # arrives immediately after a literal paste as a newline instead of
-        # submit — regression test for GH #115.
-        with patch.object(bm, '_tmux', return_value=''), patch('time.sleep') as mock_sleep:
-            bm.tmux_send_keys('%0', 'ls', True, True)
+        # submit — regression test for GH #115. The settle is asyncio.sleep
+        # now, not a blocked worker thread.
+        with patch.object(bm, '_tmux', return_value=''), \
+             patch.object(bm, '_smarter_pane_name', return_value='codex'), \
+             patch.object(bm.asyncio, 'sleep') as mock_sleep, \
+             patch.object(bm.time, 'sleep') as blocking:
+            asyncio.run(bm.tmux_send_keys('%0', 'ls', True, True))
         mock_sleep.assert_called_once_with(bm._PASTE_BURST_SETTLE)
+        blocking.assert_not_called()
 
     def test_send_keys_non_literal_with_enter_does_not_settle(self):
-        with patch.object(bm, '_tmux', return_value=''), patch('time.sleep') as mock_sleep:
-            bm.tmux_send_keys('%0', 'Enter', True, False)
+        with patch.object(bm, '_tmux', return_value=''), \
+             patch.object(bm.asyncio, 'sleep') as mock_sleep:
+            asyncio.run(bm.tmux_send_keys('%0', 'Enter', True, False))
         mock_sleep.assert_not_called()
 
 

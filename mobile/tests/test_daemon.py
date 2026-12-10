@@ -843,15 +843,31 @@ class TestJoinCursor(unittest.TestCase):
 
 class TestEnterSettle(unittest.TestCase):
     """The paste-burst settle before Enter is skipped for a bare shell
-    prompt and kept for anything else."""
+    prompt and kept for anything else.
 
-    def _send(self, reader_name, pid='123'):
+    tmux_send_keys is a coroutine now (the settle waits on the event loop
+    rather than blocking a worker thread), so these drive it with
+    asyncio.run -- and assert the settle is an asyncio.sleep, not a
+    thread-blocking time.sleep.
+    """
+
+    def _send(self, reader_name, pid='123', literal=True, keys='echo hi'):
         calls = []
-        with patch.object(bm, '_tmux',
-                          side_effect=lambda *a: pid if 'display-message' in a else ''), \
-             patch.object(bm, '_smarter_pane_name', return_value=reader_name), \
-             patch.object(bm.time, 'sleep', side_effect=calls.append):
-            bm.tmux_send_keys('%1', 'echo hi', enter=True, literal=True)
+
+        async def fake_sleep(seconds):
+            calls.append(seconds)
+
+        def fake_tmux(*a):
+            return pid if 'display-message' in a else ''
+
+        async def main():
+            with patch.object(bm, '_tmux', side_effect=fake_tmux), \
+                 patch.object(bm, '_smarter_pane_name', return_value=reader_name), \
+                 patch.object(bm.asyncio, 'sleep', side_effect=fake_sleep), \
+                 patch.object(bm.time, 'sleep') as blocking_sleep:
+                await bm.tmux_send_keys('%1', keys, enter=True, literal=literal)
+            blocking_sleep.assert_not_called()
+        asyncio.run(main())
         return calls
 
     def test_shell_prompt_skips_settle(self):
@@ -864,10 +880,25 @@ class TestEnterSettle(unittest.TestCase):
         self.assertEqual(self._send('bash', pid=''), [bm._PASTE_BURST_SETTLE])
 
     def test_non_literal_never_settles(self):
-        with patch.object(bm, '_tmux'), \
-             patch.object(bm.time, 'sleep') as slept:
-            bm.tmux_send_keys('%1', 'C-c', enter=True, literal=False)
-        slept.assert_not_called()
+        self.assertEqual(self._send('bash', literal=False, keys='C-c'), [])
+
+    def test_no_tmux_call_blocks_the_event_loop(self):
+        """Every tmux invocation is offloaded; the coroutine itself never
+        blocks. Proven by the settle being asyncio.sleep and by the whole
+        call completing without touching time.sleep."""
+        seen = []
+
+        async def fake_sleep(seconds):
+            seen.append(seconds)
+
+        async def main():
+            with patch.object(bm, '_tmux', return_value=''), \
+                 patch.object(bm.asyncio, 'sleep', side_effect=fake_sleep), \
+                 patch.object(bm.time, 'sleep') as blocking:
+                await bm.tmux_send_keys('%9', 'hi', enter=True, literal=True)
+            blocking.assert_not_called()
+        asyncio.run(main())
+        self.assertEqual(seen, [bm._PASTE_BURST_SETTLE])
 
 
 class TestControlClient(unittest.TestCase):

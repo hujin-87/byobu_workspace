@@ -36,8 +36,94 @@ let statusInterval = null;
 // ── pane snapshot cache (in-memory only — never persisted) ────────────────
 // Stores the last-rendered HTML + scroll position for each pane so that
 // switching back to a pane is instant while the fresh snapshot loads.
+//
+// Kept as a real LRU: a Map iterates in insertion order, so re-setting an
+// existing key does NOT move it. Deleting keys().next() therefore evicted
+// the oldest *inserted* pane, not the least recently used one, and a
+// working set larger than the cap threw away the panes being cycled
+// through while keeping ones not touched for ages. Every hit is re-inserted
+// to move it to the end, and eviction takes from the front.
 const _paneCache = new Map();
-const _PANE_CACHE_MAX = 50;
+let _PANE_CACHE_MAX = 50;
+
+function _paneCacheGet(paneId) {
+  if (!_paneCache.has(paneId)) return undefined;
+  const value = _paneCache.get(paneId);
+  _paneCache.delete(paneId);      // re-insert at the end: most recently used
+  _paneCache.set(paneId, value);
+  return value;
+}
+
+function _paneCacheSet(paneId, value) {
+  _paneCache.delete(paneId);
+  _paneCache.set(paneId, value);
+  while (_paneCache.size > _PANE_CACHE_MAX) {
+    _paneCache.delete(_paneCache.keys().next().value);
+  }
+}
+
+// ── per-pane state that lives outside the pane's own message stream ───────
+// Two tables here outlive the pane they describe: the learned shell prompts
+// used for read-aloud, and the localStorage keys holding keyboard mode,
+// key-bar visibility and wrap per pane. Both grew with every pane ever
+// visited and were never swept, so a long-lived PWA accumulated them
+// indefinitely (and the localStorage ones count against the origin quota).
+function _pruneTtsPrompts(livePanes) {
+  const live = new Set(livePanes);
+  for (const id of [..._ttsPrompts.keys()]) {
+    if (!live.has(id)) _ttsPrompts.delete(id);
+  }
+}
+
+const _PER_PANE_PREFIXES = ['kbd-mode:', 'keybar:', 'wrap:'];
+const _PER_PANE_HOST   = () => `${location.hostname}:`;
+
+function _prunePerPaneState(livePanes) {
+  const live = new Set(livePanes);
+  const host = _PER_PANE_HOST();
+  // Enumerate through the Storage interface (length/key(i)) rather than
+  // Object.keys(localStorage): the latter relies on Storage exposing its
+  // entries as own enumerable properties, which is a property of the browser
+  // binding rather than of the API. Collect first, then remove -- removing
+  // while iterating a live collection invalidates the indices.
+  const keys = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key !== null) keys.push(key);
+    }
+  } catch (_) { return; }
+  for (const key of keys) {
+    const prefix = _PER_PANE_PREFIXES.find(p => key.startsWith(p));
+    if (!prefix) continue;
+    // Keys are `<prefix><hostname>:<paneId>`; only sweep this host's, and
+    // only panes that no longer exist.
+    const rest = key.slice(prefix.length);
+    if (!rest.startsWith(host)) continue;
+    const paneId = rest.slice(host.length);
+    if (live.has(paneId)) continue;
+    try { localStorage.removeItem(key); } catch (_) {}
+  }
+}
+
+// Sweep both tables against the panes the daemon just reported. Called from
+// the sessions handler, which is the only place that knows the full set.
+function _prunePaneState() {
+  const live = new Set();
+  for (const s of sessions) {
+    for (const w of (s.windows || [])) {
+      for (const p of (w.panes || [])) {
+        if (!p.dead) live.add(p.id);
+      }
+    }
+  }
+  if (!live.size) return;     // a transient empty tree must not wipe state
+  _pruneTtsPrompts(live);
+  _prunePerPaneState(live);
+  for (const id of [..._paneCache.keys()]) {
+    if (!live.has(id)) _paneCache.delete(id);
+  }
+}
 
 // Pane-switch subscribes are serialized to at most one in flight: a fresh
 // subscribe can't preempt one already sent (once write_message() has been
@@ -514,11 +600,41 @@ function setStatus(msg, cls) {
 }
 
 // ── WebSocket ──────────────────────────────────────────────────────────────
-function connect() {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(`${proto}//${location.host}/ws`);
+// One socket, one reconnect timer. connect() has several callers -- init(),
+// the offline retry, a successful pairing, and the onclose retry below -- and
+// nothing used to stop two of them overlapping. Each extra socket kept its
+// own handlers and its own server-side topology stream alive forever, since
+// `ws` was simply reassigned and never closed: a slow leak that also
+// multiplied the daemon's per-connection polling.
+let _reconnectTimer = null;
 
-  ws.onopen  = () => {
+function _wsIsLive() {
+  return !!ws && (ws.readyState === WebSocket.CONNECTING
+                  || ws.readyState === WebSocket.OPEN);
+}
+
+function _dropSocket() {
+  if (!ws) return;
+  const old = ws;
+  ws = null;
+  // Detach first: close() fires onclose, and that handler would otherwise
+  // schedule a reconnect for a socket we are deliberately replacing.
+  old.onopen = old.onclose = old.onerror = old.onmessage = null;
+  try { old.close(); } catch (_) { /* already closing */ }
+}
+
+function connect() {
+  if (_wsIsLive()) return;          // already connecting or connected
+  _dropSocket();                    // a dead socket may still be held
+  clearTimeout(_reconnectTimer);
+  _reconnectTimer = null;
+
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const sock = new WebSocket(`${proto}//${location.host}/ws`);
+  ws = sock;
+
+  sock.onopen = () => {
+    if (ws !== sock) return;        // superseded while handshaking
     setStatus('connected', 'connected');
     _connectedAt = Date.now();
     startClock();
@@ -526,7 +642,9 @@ function connect() {
     send({ type: 'list_sessions' });
     if (currentPane) _sendSubscribeNow(currentPane);
   };
-  ws.onclose = (evt) => {
+  sock.onclose = (evt) => {
+    if (ws !== sock) return;        // a stale socket's close, not ours
+    ws = null;
     stopClock();
     stopHealthMonitor();
     // In-flight tracking is scoped to one connection -- a subscribe sent
@@ -536,6 +654,9 @@ function connect() {
     _subscribeInFlight = false;
     _subscribeDeferredPaneId = null;
     clearTimeout(_subscribeSafetyTimer);
+    // Nothing to poll while disconnected; startStatusPolling() restarts it
+    // on the next successful connect.
+    stopStatusPolling();
     // A dropped connection is already maximally uncertain for anything
     // still in flight -- surface the recovery banner now rather than
     // waiting out the rest of _PENDING_SEND_TIMEOUT_MS.
@@ -545,11 +666,15 @@ function connect() {
       return;
     }
     setStatus('disconnected — reconnecting…', 'error');
-    setTimeout(connect, 3000);
+    clearTimeout(_reconnectTimer);
+    _reconnectTimer = setTimeout(connect, 3000);
   };
-  ws.onerror = () => setStatus('connection error', 'error');
+  sock.onerror = () => {
+    if (ws === sock) setStatus('connection error', 'error');
+  };
 
-  ws.onmessage = (evt) => {
+  sock.onmessage = (evt) => {
+    if (ws !== sock) return;        // superseded: ignore its frames
     let msg;
     try { msg = JSON.parse(evt.data); } catch { return; }
 
@@ -567,6 +692,10 @@ function connect() {
       sessions = msg.data || [];
       if (msg.new_session) forcedSessionId = msg.new_session;
       if (msg.new_pane) forcedPaneId = msg.new_pane;
+      // Forget cached renders, learned prompts and per-pane localStorage for
+      // panes that no longer exist. This is the only message that knows the
+      // full live set.
+      _prunePaneState();
       rebuildPaneTree();
       updateAgentAttention();
       markCurrentPaneSeen();
@@ -943,8 +1072,7 @@ function navigateTo(sessionId, windowId, paneId) {
   // it, and a patch racing that snapshot is dropped instead of spliced.
   _lines = null;
   if (currentPane && output.innerHTML) {
-    _paneCache.set(currentPane, { html: output.innerHTML, scrollTop: output.scrollTop });
-    if (_paneCache.size > _PANE_CACHE_MAX) _paneCache.delete(_paneCache.keys().next().value);
+    _paneCacheSet(currentPane, { html: output.innerHTML, scrollTop: output.scrollTop });
   }
   if (currentPane) {
     _saveKbdMode(currentPane, kbdMode);
@@ -972,7 +1100,7 @@ function navigateTo(sessionId, windowId, paneId) {
   btnSend.disabled  = false;
   output.className  = '';
 
-  const cached = _paneCache.get(paneId);
+  const cached = _paneCacheGet(paneId);
   if (cached) {
     output.innerHTML  = cached.html;
     output.scrollTop  = cached.scrollTop;
@@ -3394,6 +3522,9 @@ function _healthTick() {
   // than only once it finally resolves -- otherwise a stalling link keeps
   // showing the last-known-good color for up to HEALTH_STALLED_MS.
   if (_pingSentAt === null) return;
+  // Nothing to repaint while the tab is hidden; the next visible tick
+  // grades from the still-running stopwatch rather than the wall clock.
+  if (document.hidden) return;
   const elapsed = performance.now() - _pingSentAt;
   if (elapsed >= HEALTH_GREEN_MS) _gradeHealth(elapsed);
 }
@@ -3415,15 +3546,31 @@ function startClock() {
   // YYYY-MM-DD HH:MM:SS, always, in the connected machine's timezone (never
   // the browser's) — built from formatToParts rather than trusting a
   // locale's default field order, so it's exact regardless of browser/locale.
-  // Rebuilt every tick since _serverTz can change (e.g. switching machines).
+  //
+  // The formatter is cached per timezone: constructing one is expensive
+  // (it compiles the locale and zone data), and rebuilding it every single
+  // second was pure waste. It is only rebuilt when _serverTz changes, e.g.
+  // after switching machines.
+  let fmt = null, fmtTz = null;
   function tick() {
+    // A backgrounded tab keeps its header hidden, so there is nothing to
+    // draw; the timer stays alive and paints again on return.
+    if (document.hidden) return;
+    if (!fmt || fmtTz !== _serverTz) {
+      try {
+        fmt = new Intl.DateTimeFormat('en-US', {
+          timeZone: _serverTz,
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit',
+          hourCycle: 'h23',
+        });
+        fmtTz = _serverTz;
+      } catch (_) {
+        fmt = null;               // unknown zone: keep the last reading
+        return;
+      }
+    }
     const now = new Date(Date.now() + _serverOffset);
-    const fmt = new Intl.DateTimeFormat('en-US', {
-      timeZone: _serverTz,
-      year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit',
-      hourCycle: 'h23',
-    });
     const parts = {};
     for (const p of fmt.formatToParts(now)) parts[p.type] = p.value;
     headerClock.textContent =
@@ -3467,12 +3614,17 @@ function startStatusPolling() {
   }
 }
 
+function stopStatusPolling() {
+  if (statusInterval) { clearInterval(statusInterval); statusInterval = null; }
+}
+
 // ── pairing screen ─────────────────────────────────────────────────────────
 function showPairScreen() {
   pairOverlay.style.display = 'flex';
   pairCodeInput.value = '';
   pairError.textContent = '';
-  if (statusInterval) { clearInterval(statusInterval); statusInterval = null; }
+  stopStatusPolling();
+  _dropSocket();
   // Take the code out of the URL bar and history as soon as it has been
   // read, whether or not pairing then succeeds; and only auto-submit a
   // fragment that is exactly a code, so a stray link cannot spend a guess.

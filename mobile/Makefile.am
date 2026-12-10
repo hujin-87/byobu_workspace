@@ -80,9 +80,11 @@ EXTRA_DIST = \
 	tests/test_advertise.py \
 	tests/test_ctl.py \
 	tests/test_lock.cjs \
+	tests/test_pane_cache.cjs \
 	tests/test_paths.py \
 	tests/test_daemon.py \
-	tests/test_daemon_extended.py
+	tests/test_daemon_extended.py \
+	tests/test_daemon_cost.py
 
 CLEANFILES = $(WRAPPERS:%=%.gen)
 

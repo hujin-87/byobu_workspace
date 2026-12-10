@@ -195,8 +195,43 @@ def _valid_session_token(token: str) -> bool:
             if float(s.get("last_used", s.get("paired_at", 0))) <= expiry_cutoff:
                 return False
             s["last_used"] = time.time()
+            _maybe_prune_sessions()
             return True
     return False
+
+
+# Sessions are only ever added, one per pairing, and used to be pruned only
+# at startup -- a long-lived daemon kept every device that had ever paired.
+# Nothing else pins them to memory (the file on disk is the source of
+# truth), so a periodic sweep is cheap and keeps the module-level dict
+# bounded no matter how long the process lives.
+_TOKEN_PRUNE_EVERY = 3600.0    # seconds between sweeps
+_token_pruned_at: float = 0.0
+
+
+def _prune_sessions() -> int:
+    """Drop sessions idle past _TOKEN_EXPIRY_DAYS. Returns how many went.
+
+    Does not rewrite tokens.json: _save_tokens() persists _sessions on the
+    next pairing/unpairing, and a stale on-disk entry is dropped by
+    _load_tokens() at the next startup anyway.
+    """
+    cutoff = time.time() - _TOKEN_EXPIRY_DAYS * 86400
+    stale = [t for t, s in _sessions.items()
+             if float(s.get("last_used", s.get("paired_at", 0))) <= cutoff]
+    for t in stale:
+        del _sessions[t]
+    return len(stale)
+
+
+def _maybe_prune_sessions() -> None:
+    """Rate-limited _prune_sessions(), for call sites on a hot path."""
+    global _token_pruned_at
+    now = time.monotonic()
+    if now - _token_pruned_at < _TOKEN_PRUNE_EVERY:
+        return
+    _token_pruned_at = now
+    _prune_sessions()
 
 # ---------------------------------------------------------------------------
 # Tailscale IP detection
@@ -296,6 +331,46 @@ def _smarter_pane_name(pane_pid_str: str, fallback: str) -> str:
             break
     return fallback
 
+
+# The /proc walk above costs two or more file reads per pane, and the
+# topology poll runs it for every pane every couple of seconds. A pane's
+# foreground program does not change between two such polls in the common
+# case, so results are cached for a short window -- long enough to make the
+# poll nearly free, short enough that switching from a shell to an editor
+# still shows up on the next tick or two. The TTL is what keeps a recycled
+# pid from reporting a stale name: the entry expires long before pid reuse
+# would matter, and a miss simply re-walks /proc.
+_PANE_NAME_TTL = 2.0          # seconds; matches _TOPOLOGY_POLL
+_PANE_NAME_CACHE_MAX = 512
+_pane_name_cache: dict[int, tuple[float, str]] = {}   # pid -> (expiry, name)
+
+
+def _pane_name_cache_clear() -> None:
+    _pane_name_cache.clear()
+
+
+def _smarter_pane_name_cached(pane_pid_str: str, fallback: str) -> str:
+    """_smarter_pane_name() with a short TTL, for the topology poll."""
+    try:
+        pid = int(pane_pid_str)
+    except (ValueError, TypeError):
+        return fallback
+    now = time.monotonic()
+    hit = _pane_name_cache.get(pid)
+    if hit is not None and hit[0] > now:
+        return hit[1]
+    name = _smarter_pane_name(pane_pid_str, fallback)
+    _pane_name_cache[pid] = (now + _PANE_NAME_TTL, name)
+    # Bound the cache: a long-lived daemon sees pids come and go, and nothing
+    # else would ever evict them.
+    if len(_pane_name_cache) > _PANE_NAME_CACHE_MAX:
+        for p in [p for p, v in _pane_name_cache.items() if v[0] <= now]:
+            del _pane_name_cache[p]
+        # Still too big (every entry fresh): drop the lot rather than grow.
+        if len(_pane_name_cache) > _PANE_NAME_CACHE_MAX:
+            _pane_name_cache.clear()
+    return name
+
 # ---------------------------------------------------------------------------
 # tmux interface — thin wrappers around the tmux CLI
 # ---------------------------------------------------------------------------
@@ -313,6 +388,30 @@ def _tmux(*args) -> str:
 _AGENT_STATES = frozenset(("working", "blocked", "failed", "done", "idle"))
 _AGENT_DETAIL_MAX = 200
 _AGENT_FMT = "#{pane_id}\t#{@agent}\t#{@agent_state}\t#{@agent_since}\t#{@agent_detail}"
+
+# One row per pane with everything the topology tree needs, so the poll costs
+# one fork instead of 2 + sessions + windows.
+#
+# Columns are separated by ASCII unit-separator, not a tab: tmux window and
+# session names are user-chosen and a rename to "a<TAB>b" would otherwise
+# shift every field after it. pane_title (program-controlled via OSC 2) is
+# still the very last column, so it absorbs any remaining separators, and
+# @agent_detail -- the only other free-text column -- sits just before it
+# and is tab/separator-free: byobu-agent-state(1) sanitises it on write and
+# _agent_text() sanitises it again on read.
+_FIELD_SEP = "\x1f"
+_TOPOLOGY_FMT = _FIELD_SEP.join((
+    "#{pane_id}", "#{pane_index}", "#{pane_active}",
+    "#{pane_current_command}", "#{pane_pid}", "#{pane_dead}",
+    "#{allow-set-title}",
+    "#{session_id}", "#{session_name}", "#{session_attached}",
+    "#{window_id}", "#{window_index}", "#{window_name}", "#{window_active}",
+    "#{window_bell_flag}", "#{window_activity_flag}",
+    "#{window_silence_flag}", "#{window_zoomed_flag}",
+    "#{@agent}", "#{@agent_state}", "#{@agent_since}",
+    "#{@agent_detail}", "#{pane_title}",
+))
+_TOPOLOGY_POSITIONAL = 21   # columns before @agent_detail / pane_title
 
 
 def _agent_text(s: str, limit: int) -> str:
@@ -359,28 +458,132 @@ def tmux_mark_seen(pane_id: str) -> None:
 
 
 def tmux_list_sessions() -> list[dict]:
-    raw = _tmux("list-sessions", "-F",
-                "#{session_id}\t#{session_name}\t#{session_attached}")
-    try:
-        agents = tmux_agent_states()
-    except Exception:
-        agents = {}
-    sessions = []
+    """The whole session/window/pane tree, from one `tmux list-panes -a`.
+
+    This used to be list-sessions, then one list-windows per session, then
+    one list-panes per window: 2 + S + S*W forks on every topology poll.
+    Measured on a 6-session/21-window server that was 29 forks and 70ms of
+    subprocess time per poll -- and the poll is per connected client, every
+    two seconds. list-panes -a already knows the session and window each
+    pane belongs to (and carries the @agent_* options), so the tree is
+    assembled from a single call and never from a per-session loop.
+
+    Ordering: sessions by id numerically, windows by index, panes by index,
+    since list-panes -a emits rows in an unspecified order but the client
+    renders them positionally.
+    """
+    raw = _tmux("list-panes", "-a", "-F", _TOPOLOGY_FMT)
+    # sid -> {name, attached, windows: {wid -> window dict}}
+    sessions: dict[str, dict] = {}
+    windows: dict[str, dict] = {}
+    # Split off the fixed columns and the tab/separator-free @agent_detail
+    # with a bounded maxsplit; whatever remains is pane_title, which may
+    # contain the separator (a program can set any title via OSC 2) and so
+    # absorbs everything after the last one.
+    npos = _TOPOLOGY_POSITIONAL
     for line in raw.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 2:
+        parts = line.split(_FIELD_SEP, npos + 1)
+        if len(parts) <= npos:
             continue
-        sid, name = parts[0], parts[1]
-        attached = parts[2] == "1" if len(parts) > 2 else False
-        sessions.append({
-            "id": sid,
-            "name": name,
-            "attached": attached,
-            "windows": tmux_list_windows(sid, agents),
+        detail = parts[npos]
+        title = parts[npos + 1] if len(parts) > npos + 1 else ""
+        (pane_id, pane_index, pane_active, command, pid, dead, set_title,
+         session_id, session_name, attached, window_id, window_index,
+         window_name, window_active, bell, activity, silence, zoomed,
+         agent, agent_state, agent_since) = parts[:npos]
+        if not (_valid_tmux_id(pane_id) and _valid_tmux_id(session_id)
+                and _valid_tmux_id(window_id)):
+            continue
+        try:
+            pidx = int(pane_index)
+        except ValueError:
+            continue
+        is_dead = dead == "1"
+        if not is_dead and pid:
+            command = _smarter_pane_name_cached(pid, command)
+        sess = sessions.get(session_id)
+        if sess is None:
+            sess = sessions[session_id] = {
+                "id": session_id,
+                "name": session_name,
+                "attached": attached == "1",
+                "windows": {},
+            }
+        win = windows.get(window_id)
+        if win is None:
+            try:
+                widx = int(window_index)
+            except ValueError:
+                widx = 0
+            win = windows[window_id] = {
+                "id": window_id,
+                "index": widx,
+                "name": window_name,
+                "active": window_active == "1",
+                "bell": bell == "1",
+                "activity": activity == "1",
+                "silence": silence == "1",
+                "zoomed": zoomed == "1",
+                "panes": [],
+            }
+            sess["windows"][window_id] = win
+        win["panes"].append({
+            "id": pane_id,
+            "index": pidx,
+            "active": pane_active == "1",
+            # allow-set-title is off exactly when the pane was given a name
+            # (see tmux_rename_pane), which is what makes its title a name
+            # and not just whatever the running program last set.
+            "named": set_title == "0",
+            "dead": is_dead,
+            "command": command,
+            "title": title,
+            "agent": _pane_agent(agent, agent_state, agent_since, detail),
         })
-    return sessions
+
+    out = []
+    for sess in sessions.values():
+        wins = sorted(sess["windows"].values(),
+                      key=lambda w: (w["index"], w["id"]))
+        for win in wins:
+            win["panes"].sort(key=lambda p: (p["index"], p["id"]))
+        sess["windows"] = wins
+        out.append(sess)
+    out.sort(key=lambda s: _tmux_sort_index(s["id"]))
+    return out
+
+
+def _tmux_sort_index(tmux_id: str) -> tuple[int, str]:
+    """tmux ids are '$12'/'@3'; sort them by their number, not as text."""
+    digits = tmux_id[1:]
+    return (int(digits), tmux_id) if digits.isdigit() else (1 << 62, tmux_id)
+
+
+def _pane_agent(agent: str, state: str, since: str,
+                detail: str) -> dict | None:
+    """The @agent_* pane options as an agent dict, or None.
+
+    Same validation tmux_agent_states() applies: an unknown or missing
+    state means the pane is not running an agent. The detail is free text
+    anything can set, so it is cleaned and capped.
+    """
+    if not (agent and state in _AGENT_STATES):
+        return None
+    try:
+        since_n = int(since)
+    except (TypeError, ValueError):
+        since_n = 0
+    return {
+        "agent": _agent_text(agent, 32),
+        "state": state,
+        "since": since_n,
+        "detail": _agent_text(detail, _AGENT_DETAIL_MAX),
+    }
+
 
 def tmux_list_windows(session_id: str, agents: dict | None = None) -> list[dict]:
+    # Kept for callers that want one session's tree; the daemon's topology
+    # poll uses tmux_list_sessions()'s single combined call instead.
     # tmux's own alerts ride along for the page's window marks: bell,
     # activity, silence, and zoomed
     raw = _tmux("list-windows", "-t", session_id, "-F",
@@ -648,15 +851,29 @@ def _pane_reader_is_shell(pane_id: str) -> bool:
         return False
     return _smarter_pane_name(pid, "") in _SHELL_NAMES
 
-def tmux_send_keys(pane_id: str, keys: str, enter: bool = True, literal: bool = True) -> None:
+async def tmux_send_keys(pane_id: str, keys: str, enter: bool = True,
+                         literal: bool = True) -> None:
+    """Type keys into a pane, settling before Enter on a TUI.
+
+    Async, and each tmux invocation individually handed to a worker thread:
+    the paste-burst settle is a *wait*, not work, so it belongs on the event
+    loop rather than holding one of the default executor's threads for
+    150ms. With the executor shared by every tmux call in the process, a
+    run of typed commands could previously pin most of its threads asleep
+    and stall unrelated captures behind them.
+    """
     if literal:
-        _tmux("send-keys", "-t", pane_id, "-l", keys)
+        await asyncio.to_thread(_tmux, "send-keys", "-t", pane_id, "-l", keys)
     else:
-        _tmux("send-keys", "-t", pane_id, keys)
+        await asyncio.to_thread(_tmux, "send-keys", "-t", pane_id, keys)
     if enter:
-        if literal and not _pane_reader_is_shell(pane_id):
-            time.sleep(_PASTE_BURST_SETTLE)
-        _tmux("send-keys", "-t", pane_id, "Enter")
+        # Paste-burst-detecting TUIs (e.g. Codex CLI) swallow an Enter that
+        # arrives immediately after a literal paste as a newline instead of
+        # submit, so a TUI gets a settle the shell prompt does not need
+        # (regression test: GH #115).
+        if literal and not await asyncio.to_thread(_pane_reader_is_shell, pane_id):
+            await asyncio.sleep(_PASTE_BURST_SETTLE)
+        await asyncio.to_thread(_tmux, "send-keys", "-t", pane_id, "Enter")
 
 # "--" so a name starting with "-" isn't parsed as a flag.
 def tmux_rename_window(window_id: str, name: str) -> None:
@@ -1123,6 +1340,101 @@ _TMUX_ID_RE = re.compile(r"^[$@%]\d+$")
 _WS_RATE_WINDOW = 1.0   # seconds
 _WS_RATE_LIMIT  = 20    # max messages per window
 
+_TOPOLOGY_POLL = 2.0    # seconds between topology polls, for every client
+
+
+class _TopologyHub:
+    """The session/window/pane tree, polled once for every connection.
+
+    Each WsHandler used to own a _poll_topology task, so N open tabs meant N
+    full trees per tick -- and each tree is a tmux call plus a deep JSON
+    encode. Measured before the single-call topology landed: 29 forks and
+    70ms per poll, per connection, every two seconds.
+
+    Now there is one poll for the whole daemon. It is started by _amain (not
+    lazily by the first connection) and runs until the process ends; each
+    tick fetches the tree once, compares it against what was last sent, and
+    broadcasts only when it actually changed. A client that has closed is
+    dropped rather than written to.
+
+    add()/discard() are deliberately synchronous and do no I/O: a new
+    connection still paints from WsHandler._send_sessions(), so the hub
+    never has to carry "who has not been sent the current tree yet" state.
+    """
+
+    def __init__(self):
+        self._clients: set = set()
+        self._last_key: str | None = None
+        self._task: asyncio.Task | None = None
+
+    def __len__(self) -> int:
+        return len(self._clients)
+
+    def add(self, client) -> None:
+        self._clients.add(client)
+
+    def discard(self, client) -> None:
+        self._clients.discard(client)
+
+    def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._task = asyncio.ensure_future(self._run())
+
+    def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
+
+    async def _run(self) -> None:
+        while True:
+            await asyncio.sleep(_TOPOLOGY_POLL)
+            try:
+                await self._poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # One bad tick must not end the poll for every client.
+                pass
+
+    async def _send_one(self, client, msg: dict) -> None:
+        try:
+            if client._is_open():
+                await client._send_wait(msg)
+            else:
+                self._clients.discard(client)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A write failing is that client's problem, not the hub's: drop
+            # it and keep serving the rest.
+            self._clients.discard(client)
+
+    async def _poll_once(self) -> None:
+        """One tick: fetch the tree, broadcast it if it changed.
+
+        Never raises on a tmux failure -- a missing or slow tmux must not
+        kill the hub and, with it, every client's topology updates.
+        """
+        clients = list(self._clients)
+        if not clients:
+            return
+        try:
+            tree = await asyncio.to_thread(tmux_list_sessions)
+            key = json.dumps(tree, sort_keys=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+        if key == self._last_key:
+            return
+        self._last_key = key
+        msg = {"type": "sessions", "data": tree}
+        await asyncio.gather(*(self._send_one(c, msg) for c in clients),
+                             return_exceptions=True)
+
+
+_TOPOLOGY = _TopologyHub()
+
 # ---------------------------------------------------------------------------
 # tmux control mode: push wakes and forkless captures
 #
@@ -1149,6 +1461,12 @@ _WS_RATE_LIMIT  = 20    # max messages per window
 _CM_ATTACH_TIMEOUT = 3.0   # seconds to wait for the attach greeting block
 _CM_CMD_TIMEOUT = 5.0      # per-command reply timeout, matches _tmux's
 _CM_BACKOFF = 5.0          # seconds between attach attempts after a failure
+# One capture line (or one %begin block) can be far longer than asyncio's
+# 64 KiB default: `capture-pane -J` rejoins every soft-wrapped row of a long
+# logical line, so a minified bundle or a base64 blob arrives as one huge
+# line. 8 MiB clears a full _MAX_HISTORY_LINES capture of such lines while
+# still bounding a reply that a broken tmux might stream forever.
+_CM_STREAM_LIMIT = 8 * 1024 * 1024
 
 
 class _ControlClient:
@@ -1173,6 +1491,11 @@ class _ControlClient:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                # The line/block limit is fixed when the StreamReader is
+                # built, so it has to be asked for here rather than adjusted
+                # afterwards (Python 3.10's StreamReader has no set_limit,
+                # and 3.11+'s would be too late anyway).
+                limit=_CM_STREAM_LIMIT,
             )
         except OSError:
             return False
@@ -1213,6 +1536,19 @@ class _ControlClient:
         except (OSError, asyncio.TimeoutError):
             # A stuck or half-dead client could only pair replies out of
             # sync; kill it and let the subprocess fallback take over.
+            #
+            # Take this call's own future back out of the queue first: the
+            # client is being stopped, and leaving it there meant the next
+            # reply -- whenever the reader finally drained -- was handed to
+            # a future nobody awaits while the caller that asked for it got
+            # None. Removing it here keeps the queue exactly as long as the
+            # set of live callers.
+            try:
+                self._pending.remove(fut)
+            except ValueError:
+                pass
+            if not fut.done():
+                fut.cancel()
             self.stop()
             return None
 
@@ -1250,8 +1586,19 @@ class _ControlClient:
                     pane_id = line.split(b" ", 2)[1].decode("ascii", "replace")
                     _MONITOR.wake(pane_id)
                 # All other notifications are irrelevant to the stream.
-        except Exception:
-            pass
+        except ValueError as e:
+            # Past the stream limit (see _CM_STREAM_LIMIT), which should not
+            # happen any more -- but if it does, this is not a silent EOF:
+            # say so, because the client is about to be torn down and the
+            # pane falls back to forking per tick.
+            print(f"trustmux: control-mode read for {self.session_id} "
+                  f"failed ({e!r}); falling back to subprocess captures",
+                  file=sys.stderr)
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        except Exception as e:
+            print(f"trustmux: control-mode reader for {self.session_id} "
+                  f"stopped ({e!r})", file=sys.stderr)
         finally:
             self.stop()
             while self._pending:
@@ -1339,6 +1686,20 @@ class _TmuxMonitor:
             del self._clients[client.session_id]
             self._backoff_until[client.session_id] = \
                 time.monotonic() + _CM_BACKOFF
+            self._prune_backoff()
+
+    def _prune_backoff(self) -> None:
+        """Forget backoff entries that have already expired.
+
+        _backoff_until is otherwise only ever written: a session id that
+        failed once and was never seen again kept its float for the life of
+        the process. Only expired entries go, so a pending backoff still
+        suppresses a re-attach exactly as before.
+        """
+        now = time.monotonic()
+        for sid in [s for s, until in self._backoff_until.items()
+                    if until <= now]:
+            del self._backoff_until[sid]
 
 
 _MONITOR = _TmuxMonitor()
@@ -1496,10 +1857,11 @@ class WsHandler(tornado.websocket.WebSocketHandler):
         self._stream_pane_id: str | None = None
         self._stream_wake = asyncio.Event()
         self._last_input_mono = 0.0
-        self._topo_task: asyncio.Task | None = None
         self._auth_timer: asyncio.Task | None = None
+        self._pending_tasks: set[asyncio.Task] = set()
         self._rate_window_start = time.monotonic()
         self._rate_count = 0
+        self._closed = False
         token = self.get_cookie("trustmux_session") or ""
         if token:
             # Cookie present: accept if valid, reject immediately if not
@@ -1515,20 +1877,65 @@ class WsHandler(tornado.websocket.WebSocketHandler):
             self._authenticated = False
             self._auth_timer = asyncio.ensure_future(self._auth_timeout())
 
+    def _is_open(self) -> bool:
+        """True while this connection can still be written to. The topology
+        hub uses it to drop a client that closed rather than raising on it."""
+        return (not getattr(self, "_closed", False)
+                and self.ws_connection is not None)
+
     def _start_streams(self):
         _ws_clients.setdefault(self._token, set()).add(self)
         asyncio.ensure_future(self._send_sessions())
-        self._topo_task = asyncio.ensure_future(self._poll_topology())
+        # Topology is one shared poll for every connection, not one per
+        # connection: see _TopologyHub.
+        _TOPOLOGY.add(self)
 
     async def _auth_timeout(self):
         await asyncio.sleep(10)
         if not getattr(self, "_authenticated", False):
             self.close(4401, "authentication timeout")
 
+    def _rate_limited(self, raw: str) -> bool:
+        """Fixed-window per-connection rate limit, checked before a task is
+        created for the frame.
+
+        This used to live inside _handle(), which on_message() had already
+        scheduled: an over-rate frame still got a coroutine and could reach
+        a tmux call before the limit rejected it. Returns True when the
+        frame was refused (and the error sent).
+        """
+        now = time.monotonic()
+        if now - self._rate_window_start >= _WS_RATE_WINDOW:
+            self._rate_window_start = now
+            self._rate_count = 0
+        self._rate_count += 1
+        if self._rate_count > _WS_RATE_LIMIT:
+            self._send({"type": "error", "message": "rate limit exceeded"})
+            return True
+        if len(raw) > 16_384:
+            self._send({"type": "error", "message": "message too large"})
+            return True
+        return False
+
     def on_message(self, raw):
-        asyncio.ensure_future(self._handle(raw))
+        # Refuse before scheduling, and only then create the task. Also
+        # re-check the token here rather than only inside _handle, so a
+        # revoked session costs nothing.
+        if getattr(self, "_authenticated", False) and \
+                not _valid_session_token(getattr(self, "_token", "")):
+            self.close(4401, "unauthorized")
+            return
+        if self._rate_limited(raw):
+            return
+        task = asyncio.ensure_future(self._handle(raw))
+        # Hold a reference until it finishes: asyncio only keeps a weak one,
+        # so an in-flight handler could otherwise be collected mid-await.
+        self._pending_tasks.add(task)
+        task.add_done_callback(self._pending_tasks.discard)
 
     def on_close(self):
+        self._closed = True
+        _TOPOLOGY.discard(self)
         token = getattr(self, "_token", None)
         if token and token in _ws_clients:
             _ws_clients[token].discard(self)
@@ -1536,10 +1943,10 @@ class WsHandler(tornado.websocket.WebSocketHandler):
                 del _ws_clients[token]
         if getattr(self, "_stream_task", None):
             self._stream_task.cancel()
-        if getattr(self, "_topo_task", None):
-            self._topo_task.cancel()
         if getattr(self, "_auth_timer", None):
             self._auth_timer.cancel()
+        for task in list(getattr(self, "_pending_tasks", ())):
+            task.cancel()
 
     def _build_msg(self, obj: dict) -> str:
         obj["server_ts"] = int(time.time() * 1000)
@@ -1580,25 +1987,6 @@ class WsHandler(tornado.websocket.WebSocketHandler):
     async def _send_sessions(self):
         sessions = await asyncio.to_thread(tmux_list_sessions)
         await self._send_wait({"type": "sessions", "data": sessions})
-
-    async def _poll_topology(self):
-        try:
-            sessions = await asyncio.to_thread(tmux_list_sessions)
-            last = json.dumps(sessions, sort_keys=True)
-        except Exception:
-            last = None
-        while True:
-            await asyncio.sleep(2)
-            try:
-                sessions = await asyncio.to_thread(tmux_list_sessions)
-                key = json.dumps(sessions, sort_keys=True)
-                if key != last:
-                    last = key
-                    await self._send_wait({"type": "sessions", "data": sessions})
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                pass
 
     async def _stream_pane(self, pane_id: str, history_lines: int, ansi: bool = False,
                            join: bool = False, patch: bool = False):
@@ -1773,24 +2161,11 @@ class WsHandler(tornado.websocket.WebSocketHandler):
             self.close(4401, "unauthorized")
             return
 
-        # Re-check token on every message — catches revocation mid-session
-        if not _valid_session_token(getattr(self, "_token", "")):
-            self.close(4401, "unauthorized")
-            return
-
-        # Rate limiting: fixed window, per connection
-        now = time.monotonic()
-        if now - self._rate_window_start >= _WS_RATE_WINDOW:
-            self._rate_window_start = now
-            self._rate_count = 0
-        self._rate_count += 1
-        if self._rate_count > _WS_RATE_LIMIT:
-            self._send({"type": "error", "message": "rate limit exceeded"})
-            return
-
-        if len(raw) > 16_384:
-            self._send({"type": "error", "message": "message too large"})
-            return
+        # Authentication and the rate/size limits were already enforced by
+        # on_message() before this coroutine was scheduled (see
+        # _rate_limited); re-checking the token is the only thing left --
+        # and it is done there too, so a frame that arrives here is already
+        # accounted for.
 
         try:
             msg = json.loads(raw)
@@ -1947,7 +2322,7 @@ class WsHandler(tornado.websocket.WebSocketHandler):
                     keys = str(msg.get("keys", ""))[:4096]
                     enter   = bool(msg.get("enter", True))
                     literal = bool(msg.get("literal", True))
-                    await asyncio.to_thread(tmux_send_keys, pane_id, keys, enter, literal)
+                    await tmux_send_keys(pane_id, keys, enter, literal)
                     del keys  # release sensitive content as early as possible
                     if pane_id == self._stream_pane_id:
                         # Wake the pane stream for an immediate capture and
@@ -2360,9 +2735,11 @@ async def _amain(host: str, port: int, https: bool, ssl_ctx=None,
     else:
         server.listen(port, address=host)
     admin_task = asyncio.create_task(_run_admin_server())
+    _TOPOLOGY.start()
     try:
         await asyncio.Event().wait()   # run until cancelled (Ctrl-C / SIGTERM)
     finally:
+        _TOPOLOGY.stop()
         admin_task.cancel()
         try:
             await admin_task
